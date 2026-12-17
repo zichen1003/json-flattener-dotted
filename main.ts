@@ -15,10 +15,17 @@
 //    [columnIndex, text] pairs, with the total byte size accumulated.
 //  - Column names are sorted with JavaScript's default string order
 //    (UTF-16 code units). Each sparse row is insertion-sorted by final
-//    column position (rows hold few cells), then written into one Buffer
-//    pre-filled with commas: empty cells cost nothing but the memset,
-//    and each present cell is written at its computed offset. This avoids
-//    building a huge rope string and flattening/encoding it afterwards.
+//    column position (rows hold few cells); a dense row (many cells over
+//    few columns, where insertion sort would go quadratic on shuffled
+//    keys) is placed by counting into a reusable slot array instead.
+//    Rows are then written into one Buffer pre-filled with commas: empty
+//    cells cost nothing but the memset, and each present cell is written
+//    at its computed offset. This avoids building a huge rope string and
+//    flattening/encoding it afterwards.
+//  - A field that needs quoting only for a comma/LF/CR (no quote inside)
+//    is wrapped directly, skipping the replaceAll scan for doubled
+//    quotes; that is the common case for comma-bearing text and for
+//    arrays of numbers.
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -68,8 +75,12 @@ function walk(obj, node, row) {
       }
       let cell;
       if (type === 'string') {
+        // Quote only when the text holds , " LF or CR; when it holds no
+        // quote at all, wrapping is enough (no replaceAll scan).
         cell = NEEDS_QUOTES.test(value)
-          ? '"' + value.replaceAll('"', '""') + '"'
+          ? value.indexOf('"') >= 0
+            ? '"' + value.replaceAll('"', '""') + '"'
+            : '"' + value + '"'
           : value;
         cellBytes += Buffer.byteLength(cell);
       } else if (type === 'number') {
@@ -84,11 +95,16 @@ function walk(obj, node, row) {
         // Array: compact JSON text, never flattened. It can contain a
         // comma or quote (then it needs CSV quoting) but never a literal
         // LF/CR, since JSON.stringify escapes those inside strings.
+        // Check for a quote first: string/object arrays have one near the
+        // start, and number arrays (comma but no quote) then skip the
+        // replaceAll scan entirely. '[]' and '[7]' need no quoting.
         const text = JSON.stringify(value);
         cell =
-          text.indexOf(',') >= 0 || text.indexOf('"') >= 0
+          text.indexOf('"') >= 0
             ? '"' + text.replaceAll('"', '""') + '"'
-            : text;
+            : text.indexOf(',') >= 0
+              ? '"' + text + '"'
+              : text;
         cellBytes += Buffer.byteLength(cell);
       }
       row.push(child.col, cell);
@@ -111,7 +127,9 @@ for (let i = 0; i < sorted.length; i++) {
   position[nameIndex.get(sorted[i])] = i;
   const name = sorted[i];
   const field = NEEDS_QUOTES.test(name)
-    ? '"' + name.replaceAll('"', '""') + '"'
+    ? name.indexOf('"') >= 0
+      ? '"' + name.replaceAll('"', '""') + '"'
+      : '"' + name + '"'
     : name;
   header[i] = field;
   headerBytes += Buffer.byteLength(field);
@@ -138,7 +156,35 @@ if (ncols > 0) {
   offset = 1;
 }
 
+// Lazily allocated slot array for dense rows (see below); stays null when
+// every row is sparse, so sparse tables pay nothing for it.
+let slots = null;
+
 for (const row of rows) {
+  const pairs = row.length / 2;
+  if (pairs > 16 && pairs * pairs > 4 * ncols) {
+    // Dense row: keys arrive in random order, so insertion sort would be
+    // quadratic in the cell count. Counting placement is O(ncols + cells):
+    // drop each pair's index into its column slot, then sweep the slots in
+    // column order, resetting each used slot for the next row. A row never
+    // holds two cells for one column, so slots never collide.
+    if (slots === null) slots = new Int32Array(ncols).fill(-1);
+    for (let i = 0; i < row.length; i += 2) slots[position[row[i]]] = i;
+    let prev = -1;
+    let cursor = offset;
+    for (let p = 0; p < ncols; p++) {
+      const i = slots[p];
+      if (i < 0) continue;
+      slots[p] = -1;
+      cursor += prev < 0 ? p : p - prev;
+      cursor += buf.write(row[i + 1], cursor);
+      prev = p;
+    }
+    const lineEnd = cursor + (ncols - 1 - prev) + 1;
+    buf[lineEnd - 1] = 10;
+    offset = lineEnd;
+    continue;
+  }
   // Insertion sort the sparse pairs by final column position.
   for (let i = 2; i < row.length; i += 2) {
     const idx = row[i];
